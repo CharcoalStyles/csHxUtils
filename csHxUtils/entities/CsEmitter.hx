@@ -2,13 +2,13 @@ package csHxUtils.entities;
 
 import flixel.FlxG;
 import flixel.effects.particles.FlxParticle;
-import flixel.group.FlxGroup;
+import flixel.group.FlxGroup.FlxTypedGroup;
 import flixel.math.FlxMath;
 import flixel.math.FlxPoint;
 import flixel.tweens.FlxEase;
+import flixel.tweens.FlxEase.EaseFunction;
 import flixel.tweens.FlxTween;
 import flixel.util.FlxColor;
-import flixel.util.FlxPool;
 import csHxUtils.ExtendedLerp;
 
 typedef ParticleProps =
@@ -34,24 +34,47 @@ typedef TargetProps =
 
 typedef ParticleSequence = Array<ParticleProps>;
 
-class CsEmitter extends FlxPool<CsParticle>
+/**
+ * Particle emitter with sequenced "effect states". Add `activeMembers` to your state, then:
+ *
+ * ```haxe
+ * emitter.burst(x, y, 20, () -> [
+ *     CsEmitter.burstEmit(0xFFFF8800, 200),  // state 1: explode outwards
+ *     {                                      // state 2: fly to a point
+ *         lifespan: () -> 0.6,
+ *         target: (p) -> {origin: FlxPoint.get(p.x, p.y), target: FlxPoint.get(bar.x, bar.y), easeName: "cubeIn"}
+ *     }
+ * ]);
+ * ```
+ *
+ * Each array element is a separate state played after the previous one. To tweak the preset instead,
+ * pass a ParticleProps as burstEmit's 3rd argument.
+ *
+ * `burst` takes a factory (`() -> states`) because values like burstEmit's random velocity are
+ * rolled when the props are built, so each particle needs its own set. Use `emit` + `setEffectStates`
+ * for a single particle.
+ */
+class CsEmitter
 {
-	public var activeMembers:FlxGroup;
+	public var activeMembers:FlxTypedGroup<CsParticle>;
 
 	public function new()
 	{
-		super(() -> new CsParticle());
-		preAllocate(500);
-		activeMembers = new FlxGroup();
+		activeMembers = new FlxTypedGroup<CsParticle>();
 	}
 
-	public function emit(x:Float, y:Float)
+	/** Reuses a dead particle if there is one, otherwise creates a new one. Dead particles kill themselves. */
+	public function emit(x:Float, y:Float):CsParticle
 	{
-		var particle = this.get();
-		activeMembers.add(particle);
+		var particle = activeMembers.recycle(CsParticle, () -> new CsParticle());
 		particle.reset(x, y);
-		particle.revive();
 		return particle;
+	}
+
+	public function burst(x:Float, y:Float, count:Int, states:() -> Array<ParticleProps>)
+	{
+		for (_ in 0...count)
+			emit(x, y).setEffectStates(states());
 	}
 
 	public static function burstEmit(color:FlxColor, ?radiiMax:Float = 600, ?overwriteProps:ParticleProps = null):ParticleProps
@@ -115,35 +138,12 @@ class CsEmitter extends FlxPool<CsParticle>
 
 	static function joinProps(props:ParticleProps, overrideProps:ParticleProps):ParticleProps
 	{
-		if (overrideProps.accelerationExtended != null)
+		for (f in Reflect.fields(overrideProps))
 		{
-			props.accelerationExtended = overrideProps.accelerationExtended;
+			var v = Reflect.field(overrideProps, f);
+			if (v != null)
+				Reflect.setField(props, f, v);
 		}
-		if (overrideProps.angularVelocityExtended != null)
-		{
-			props.angularVelocityExtended = overrideProps.angularVelocityExtended;
-		}
-		if (overrideProps.velocityExtended != null)
-		{
-			props.velocityExtended = overrideProps.velocityExtended;
-		}
-		if (overrideProps.scaleExtended != null)
-		{
-			props.scaleExtended = overrideProps.scaleExtended;
-		}
-		if (overrideProps.colourExtended != null)
-		{
-			props.colourExtended = overrideProps.colourExtended;
-		}
-		if (overrideProps.alphaExtended != null)
-		{
-			props.alphaExtended = overrideProps.alphaExtended;
-		}
-		if (overrideProps.lifespan != null)
-		{
-			props.lifespan = overrideProps.lifespan;
-		}
-
 		return props;
 	}
 }
@@ -211,12 +211,12 @@ class CsParticle extends FlxParticle
 		}
 		if (scaleExtended != null)
 		{
-			this.scale = ExtendedLerp.fPlerp(scaleExtended, age / lifespan, this.scale);
+			ExtendedLerp.fPlerp(scaleExtended, age / lifespan, this.scale);
 		}
 
 		if (accelerationExtended != null)
 		{
-			this.acceleration = ExtendedLerp.fPlerp(accelerationExtended, percent);
+			ExtendedLerp.fPlerp(accelerationExtended, percent, this.acceleration);
 		}
 		if (angularVelocityExtended != null)
 		{
@@ -228,19 +228,12 @@ class CsParticle extends FlxParticle
 		}
 		if (velocityExtended != null)
 		{
-			this.velocity = ExtendedLerp.fPlerp(velocityExtended, percent);
+			ExtendedLerp.fPlerp(velocityExtended, percent, this.velocity);
 		}
 
 		if (target != null)
 		{
-			var easeName = "linear";
-
-			if (target.easeName != null)
-			{
-				easeName = target.easeName;
-			}
-
-			var easeed = getEase(easeName, percent);
+			var easeed = getEase(target.easeName, percent);
 
 			x = FlxMath.lerp(target.origin.x, target.target.x, easeed);
 			y = FlxMath.lerp(target.origin.y, target.target.y, easeed);
@@ -299,6 +292,14 @@ class CsParticle extends FlxParticle
 	override function reset(X:Float, Y:Float)
 	{
 		super.reset(X, Y);
+		// recycled particles keep their last look, so restore defaults (not in resetProps: a state change should keep it)
+		alpha = 1;
+		color = FlxColor.WHITE;
+		scale.set(1, 1);
+		angle = 0;
+		acceleration.set();
+		effectStates = [];
+		currentEffectState = 0;
 		resetProps();
 	}
 
@@ -317,87 +318,31 @@ class CsParticle extends FlxParticle
 		velocityExtended = null;
 		scaleExtended = null;
 		angularVelocityExtended = null;
+		accelerationExtended = null;
+		onComplete = null;
+		customUpdate = null;
 		target = null;
 	}
 
-	function getEase(ease:String, t:Float):Float
+	static var eases:Map<String, EaseFunction> = [
+		"backIn" => FlxEase.backIn, "backInOut" => FlxEase.backInOut, "backOut" => FlxEase.backOut,
+		"bounceIn" => FlxEase.bounceIn, "bounceInOut" => FlxEase.bounceInOut, "bounceOut" => FlxEase.bounceOut,
+		"circIn" => FlxEase.circIn, "circInOut" => FlxEase.circInOut, "circOut" => FlxEase.circOut,
+		"cubeIn" => FlxEase.cubeIn, "cubeInOut" => FlxEase.cubeInOut, "cubeOut" => FlxEase.cubeOut,
+		"elasticIn" => FlxEase.elasticIn, "elasticInOut" => FlxEase.elasticInOut, "elasticOut" => FlxEase.elasticOut,
+		"expoIn" => FlxEase.expoIn, "expoInOut" => FlxEase.expoInOut, "expoOut" => FlxEase.expoOut,
+		"quadIn" => FlxEase.quadIn, "quadInOut" => FlxEase.quadInOut, "quadOut" => FlxEase.quadOut,
+		"quartIn" => FlxEase.quartIn, "quartInOut" => FlxEase.quartInOut, "quartOut" => FlxEase.quartOut,
+		"quintIn" => FlxEase.quintIn, "quintInOut" => FlxEase.quintInOut, "quintOut" => FlxEase.quintOut,
+		"sineIn" => FlxEase.sineIn, "sineInOut" => FlxEase.sineInOut, "sineOut" => FlxEase.sineOut,
+		"smoothStepIn" => FlxEase.smoothStepIn, "smoothStepInOut" => FlxEase.smoothStepInOut, "smoothStepOut" => FlxEase.smoothStepOut,
+		"smootherStepIn" => FlxEase.smootherStepIn, "smootherStepInOut" => FlxEase.smootherStepInOut, "smootherStepOut" => FlxEase.smootherStepOut,
+	];
+
+	/** Unknown or null names are linear. */
+	function getEase(ease:Null<String>, t:Float):Float
 	{
-		return switch (ease)
-		{
-			case "backIn":
-				return FlxEase.backIn(t);
-			case "backInOut":
-				return FlxEase.backInOut(t);
-			case "backOut":
-				return FlxEase.backOut(t);
-			case "bounceIn":
-				return FlxEase.bounceIn(t);
-			case "bounceInOut":
-				return FlxEase.bounceInOut(t);
-			case "bounceOut":
-				return FlxEase.bounceOut(t);
-			case "circIn":
-				return FlxEase.circIn(t);
-			case "circInOut":
-				return FlxEase.circInOut(t);
-			case "circOut":
-				return FlxEase.circOut(t);
-			case "cubeIn":
-				return FlxEase.cubeIn(t);
-			case "cubeInOut":
-				return FlxEase.cubeInOut(t);
-			case "cubeOut":
-				return FlxEase.cubeOut(t);
-			case "elasticIn":
-				return FlxEase.elasticIn(t);
-			case "elasticInOut":
-				return FlxEase.elasticInOut(t);
-			case "elasticOut":
-				return FlxEase.elasticOut(t);
-			case "expoIn":
-				return FlxEase.expoIn(t);
-			case "expoInOut":
-				return FlxEase.expoInOut(t);
-			case "expoOut":
-				return FlxEase.expoOut(t);
-			case "quadIn":
-				return FlxEase.quadIn(t);
-			case "quadInOut":
-				return FlxEase.quadInOut(t);
-			case "quadOut":
-				return FlxEase.quadOut(t);
-			case "quartIn":
-				return FlxEase.quartIn(t);
-			case "quartInOut":
-				return FlxEase.quartInOut(t);
-			case "quartOut":
-				return FlxEase.quartOut(t);
-			case "quintIn":
-				return FlxEase.quintIn(t);
-			case "quintInOut":
-				return FlxEase.quintInOut(t);
-			case "quintOut":
-				return FlxEase.quintOut(t);
-			case "sineIn":
-				return FlxEase.sineIn(t);
-			case "sineInOut":
-				return FlxEase.sineInOut(t);
-			case "sineOut":
-				return FlxEase.sineOut(t);
-			case "smoothStepIn":
-				return FlxEase.smoothStepIn(t);
-			case "smoothStepInOut":
-				return FlxEase.smoothStepInOut(t);
-			case "smoothStepOut":
-				return FlxEase.smoothStepOut(t);
-			case "smootherStepIn":
-				return FlxEase.smootherStepIn(t);
-			case "smootherStepInOut":
-				return FlxEase.smootherStepInOut(t);
-			case "smootherStepOut":
-				return FlxEase.smootherStepOut(t);
-			default:
-				return FlxEase.linear(t);
-		}
+		var f = ease == null ? null : eases.get(ease);
+		return f == null ? t : f(t);
 	}
 }
